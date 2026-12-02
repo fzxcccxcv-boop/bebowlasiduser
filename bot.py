@@ -1,17 +1,19 @@
 # ════════════════════════════════════════════════════════════════
 #   SID PREMIUM HOSTER BOT + ULTIMATE USERBOT ENGINE (FINAL)
+#   • Fixed ParseMode.HTML (Zero BadRequest Entity Crashes)
+#   • Telegram Bot API 9.4 Colored Buttons (style) + Animated Icons
+#   • Live /setbtnicon Command to Bind Animated Custom Emojis
 #   • Per-User Dedicated API_ID & API_HASH (Flood-Free Isolation)
 #   • sessions_registry.json & process_manager.json Auto-Sync
-#   • Owner Global Account Management (/allaccounts & /sessionsjson)
-#   • Per-Slot Persistent Saved State (hosting_db.json)
-#   • Anime PFP Header Cards & Animated Deployment Steps
 # ════════════════════════════════════════════════════════════════
 
 import asyncio
+import html
 import json
 import logging
 import os
 import random
+import re
 import shutil
 import threading
 import time
@@ -19,7 +21,6 @@ from collections import defaultdict, deque
 from datetime import datetime
 from io import BytesIO
 
-# --- Optional gTTS Import for .hindivoice ---
 try:
     from gtts import gTTS
     GTTS_AVAILABLE = True
@@ -90,7 +91,6 @@ DB_JSON_FILE = os.getenv("DB_JSON_FILE", "hosting_db.json")
 SESSIONS_JSON_FILE = os.getenv("SESSIONS_JSON_FILE", "sessions_registry.json")
 PROCESS_JSON_FILE = os.getenv("PROCESS_JSON_FILE", "process_manager.json")
 
-# ─── ANIME PFP HEADERS (DISPLAYED ABOVE DEPLOYMENT STEPS & BOT MESSAGES) ───────
 ANIME_PFP_URLS = [
     "https://i.waifu.pics/m8~3~5_.jpg",
     "https://i.waifu.pics/Tj6~3kH.jpg",
@@ -98,7 +98,24 @@ ANIME_PFP_URLS = [
     "https://i.waifu.pics/q3R~8Np.jpg",
 ]
 
-# ─── CONVERSATION STATES ──────────────────────────────────────────────────────
+# Default Telegram Animated Custom Emoji IDs (Update live via /setbtnicon <key>)
+DEFAULT_BTN_ICONS = {
+    "host": "5368324170671202286",       # Rocket / Launch animation
+    "commands": "5373030690546983952",   # Menu / Terminal animation
+    "flow": "5427009714745517609",       # Wave / Flow animation
+    "status": "5231200819986047254",     # Pulse / Chart animation
+    "logout": "5465665476971471368",     # Warning / Trash animation
+    "support": "5334544901428229844",    # Crown / Star animation
+    "help": "5373001317042101552",       # Sparkle / Guide animation
+    "accounts": "5373141891321699086",   # Users / Shield animation
+    "json": "5431449001532594346",       # Folder / Data animation
+    "broadcast": "5424972470023104089",  # Megaphone animation
+    "settings": "5341715473882955310",   # Gear animation
+    "restart": "5210952531676504517",    # Refresh animation
+    "confirm": "5206607081334906820",    # Checkmark animation
+    "cancel": "5210952531676504517",     # Cross animation
+}
+
 ASK_API_ID, ASK_API_HASH, ASK_PHONE, ASK_CODE, ASK_2FA = range(5)
 pending_logins: dict = {}
 
@@ -121,7 +138,43 @@ DEFAULT_SLOT_STATE = {
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-#   DATABASE & JSON REGISTRY MANAGER (hosting_db.json + sessions_registry.json)
+#   TELEGRAM BOT API 9.4 COLORED + ANIMATED INLINE BUTTON BUILDER
+# ════════════════════════════════════════════════════════════════════════════════
+def styled_btn(
+    text: str,
+    callback_data: str,
+    style: str | None = None,
+    icon_key: str | None = None,
+    custom_emoji_id: str | None = None,
+) -> InlineKeyboardButton:
+    """
+    Creates an InlineKeyboardButton with Telegram Bot API 9.4 native colors & animated logos:
+      - style: 'primary' (Blue), 'success' (Green), 'danger' (Red), or None (Default)
+      - icon_custom_emoji_id: Animated custom emoji rendered natively inside the button
+    """
+    extra: dict = {}
+    if style in ("primary", "success", "danger"):
+        extra["style"] = style
+
+    emoji_id = custom_emoji_id
+    if not emoji_id and icon_key:
+        emoji_id = db.get_btn_icon(icon_key)
+    if emoji_id and str(emoji_id).isdigit():
+        extra["icon_custom_emoji_id"] = str(emoji_id)
+
+    return InlineKeyboardButton(
+        text=text,
+        callback_data=callback_data,
+        api_kwargs=extra if extra else None,
+    )
+
+
+def esc(val) -> str:
+    return html.escape(str(val))
+
+
+# ════════════════════════════════════════════════════════════════════════════════
+#   DATABASE & JSON REGISTRY MANAGER
 # ════════════════════════════════════════════════════════════════════════════════
 class DBManager:
     def __init__(self, filename=DB_JSON_FILE):
@@ -137,6 +190,7 @@ class DBManager:
             "bot_settings": {"is_on": True},
             "welcome_video": None,
             "anime_pfp_file_id": None,
+            "btn_icons": dict(DEFAULT_BTN_ICONS),
         }
         self.load()
 
@@ -160,6 +214,9 @@ class DBManager:
                             self.data.update(loaded)
                             self.data.setdefault("user_apis", {})
                             self.data.setdefault("slot_states", {})
+                            merged_icons = dict(DEFAULT_BTN_ICONS)
+                            merged_icons.update(self.data.get("btn_icons") or {})
+                            self.data["btn_icons"] = merged_icons
                 except Exception as e:
                     logger.warning(f"Failed to load DB: {e}")
             self.sync_sessions_json()
@@ -169,8 +226,19 @@ class DBManager:
             self._atomic_write(self.filename, self.data)
             self.sync_sessions_json()
 
+    def get_btn_icon(self, key: str) -> str | None:
+        return self.data.get("btn_icons", {}).get(key)
+
+    def set_btn_icon(self, key: str, custom_emoji_id: str | None):
+        with self._lock:
+            self.data.setdefault("btn_icons", dict(DEFAULT_BTN_ICONS))
+            if custom_emoji_id:
+                self.data["btn_icons"][key] = str(custom_emoji_id)
+            else:
+                self.data["btn_icons"].pop(key, None)
+            self.save()
+
     def sync_sessions_json(self):
-        """Exports full owner-readable registry of all users, APIs, sessions, and slot configs."""
         with self._lock:
             registry_users = {}
             total_sessions = 0
@@ -211,7 +279,6 @@ class DBManager:
             }
             self._atomic_write(SESSIONS_JSON_FILE, payload)
 
-    # --- Per-User Dedicated API Credentials ---
     def get_user_api(self, uid) -> dict | None:
         with self._lock:
             entry = self.data.get("user_apis", {}).get(str(uid))
@@ -228,7 +295,6 @@ class DBManager:
             }
             self.save()
 
-    # --- Custom Anime Header PFP ---
     def get_anime_pfp(self) -> str | None:
         return self.data.get("anime_pfp_file_id")
 
@@ -242,7 +308,6 @@ class DBManager:
             self.data["anime_pfp_file_id"] = None
             self.save()
 
-    # --- Per-Slot Persisted State ---
     def get_slot_state(self, uid, slot) -> dict:
         with self._lock:
             uid_s, slot_s = str(uid), str(slot)
@@ -283,7 +348,6 @@ class DBManager:
                 del self.data["slot_states"][uid_s][slot_s]
                 self.save()
 
-    # --- Users, Accounts, Access Control ---
     def is_sudo(self, uid, owner_id):
         return uid == owner_id or uid in self.data.get("sudo", [])
 
@@ -385,66 +449,81 @@ db = DBManager()
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-#   ANIME PFP CARD SEND / EDIT HELPERS
+#   SAFE HTML ANIME CARD HELPERS (FIXES ENTITY PARSE CRASHES)
 # ════════════════════════════════════════════════════════════════════════════════
 def _pick_anime_pfp() -> str:
     custom = db.get_anime_pfp()
     return custom if custom else random.choice(ANIME_PFP_URLS)
 
 
-async def send_anime_card(bot, chat_id: int, text: str, reply_markup=None):
-    """Sends an anime PFP header on top with the message content below."""
+def _strip_html(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
+async def send_anime_card(bot, chat_id: int, html_text: str, reply_markup=None):
+    """Sends an anime PFP header with ParseMode.HTML and guaranteed fallbacks."""
     photo_src = _pick_anime_pfp()
     try:
-        if len(text) <= 1024:
+        if len(html_text) <= 1024:
             return await bot.send_photo(
                 chat_id=chat_id,
                 photo=photo_src,
-                caption=text,
-                parse_mode=ParseMode.MARKDOWN,
+                caption=html_text,
+                parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
             )
         await bot.send_photo(chat_id=chat_id, photo=photo_src)
         return await bot.send_message(
             chat_id=chat_id,
-            text=text,
-            parse_mode=ParseMode.MARKDOWN,
+            text=html_text,
+            parse_mode=ParseMode.HTML,
             reply_markup=reply_markup,
         )
     except Exception as e:
-        logger.debug(f"Anime card photo fallback to text: {e}")
-        return await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=reply_markup,
-        )
+        logger.warning(f"Anime card photo fallback to HTML text: {e}")
+        try:
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=html_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+            )
+        except Exception as e2:
+            logger.warning(f"HTML fallback to plain text: {e2}")
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=_strip_html(html_text),
+                reply_markup=reply_markup,
+            )
 
 
-async def edit_anime_card(msg, text: str, reply_markup=None):
-    """Edits an existing anime PFP card caption or message text cleanly."""
+async def edit_anime_card(msg, html_text: str, reply_markup=None):
+    """Edits an existing anime PFP card caption or text safely in HTML mode."""
     try:
-        if getattr(msg, "photo", None) and len(text) <= 1024:
+        if getattr(msg, "photo", None) and len(html_text) <= 1024:
             return await msg.edit_caption(
-                caption=text,
-                parse_mode=ParseMode.MARKDOWN,
+                caption=html_text,
+                parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
             )
         return await msg.edit_text(
-            text=text,
-            parse_mode=ParseMode.MARKDOWN,
+            text=html_text,
+            parse_mode=ParseMode.HTML,
             reply_markup=reply_markup,
         )
     except Exception:
-        return msg
+        try:
+            if getattr(msg, "photo", None):
+                return await msg.edit_caption(caption=_strip_html(html_text), reply_markup=reply_markup)
+            return await msg.edit_text(text=_strip_html(html_text), reply_markup=reply_markup)
+        except Exception:
+            return msg
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-#   FLOOD-FREE RATE PACER (PER DEDICATED API CLIENT)
+#   FLOOD-FREE RATE PACER
 # ════════════════════════════════════════════════════════════════════════════════
 class FloodSafePacer:
-    """Paces outgoing Telegram calls per chat and handles FloodWaitError cleanly."""
-
     def __init__(self, min_gap: float = 0.25):
         self.min_gap = min_gap
         self._last_sent: dict[int, float] = defaultdict(float)
@@ -488,16 +567,16 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
     client._sid_pacer = pacer
 
     RAID_TEXTS = [
-       "तेरे मां के दूदू के बीच मेरा lund fas gaya oops 🤪（ ͜.🍆 ͜.）",
-              "𝐓ᴇʀʏ 𝐁ʜᴇ𝐍 𝐊ᴇ ( ͜. ㅅ ͜. )🥛 ʏᴜᴍᴍʏ ",
-              "𓂃☁︎ 𓂃𝐒ɪᴅᴇ 𝐇ᴀᴛ 𝐆ᴜʟᴀᴍ 𝐓ᴇʀʏ 𝐌ᴀᴀ 𝐊ᴏ 𝐂ʜᴏᴅɴᴇ  मेरी रेलगाड़ी आ रही .-'🚂-'.ᯓᡣ𐭩______ 𓂃☁︎ 𓂃",
-              "⋆⭒˚.⋆🔭 𝐒ʜᴜᴛ 𝐔ᴘ 𝐑ᴀɴᴅɪᴋᴇ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ɪ 𝐂ʜᴜᴅᴀɪ 𝐄ɴᴊᴏʏ 𝐊ʀ 𝐑ᴀʜᴀ 𝐓ᴇʟᴇ𝐒ᴄᴏᴘᴇ 𝐒ᴇ⋆⭒˚.⋆🔭",
-               " ོ༘₊⁺🇮🇳 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐈ɴᴅɪᴀ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇮🇳 ₊⁺⋆.˚",
-                      " ོ༘₊⁺🇯🇵 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐉ᴀᴘᴀɴ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇯🇵 ₊⁺⋆.˚",
-                      " ₊⁺🇺🇸 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐔𝐒𝐀 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇺🇸 ₊⁺⋆.˚",
-                      " ོ༘₊⁺🇬🇧 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐔𝐊 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇬🇧 ₊⁺⋆.˚",
-                      " ོ༘₊⁺🇰🇷 ₊⁺⋆.˚𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐊ᴏʀᴇᴀ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇰🇷 ₊⁺⋆.˚",
-          ]
+        "तेरे मां के दूदू के बीच मेरा lund fas gaya oops 🤪（ ͜.🍆 ͜.）",
+        "𝐓ᴇʀʏ 𝐁ʜᴇ𝐍 𝐊ᴇ ( ͜. ㅅ ͜. )🥛 ʏᴜᴍᴍʏ ",
+        "𓂃☁︎ 𓂃𝐒ɪᴅᴇ 𝐇ᴀᴛ 𝐆ᴜʟᴀᴍ 𝐓ᴇʀʏ 𝐌ᴀᴀ 𝐊ᴏ 𝐂ʜᴏᴅɴᴇ  मेरी रेलगाड़ी आ रही .-'🚂-'.ᯓᡣ𐭩______ 𓂃☁︎ 𓂃",
+        "⋆⭒˚.⋆🔭 𝐒ʜᴜᴛ 𝐔ᴘ 𝐑ᴀɴᴅɪᴋᴇ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ɪ 𝐂ʜᴜᴅᴀɪ 𝐄ɴᴊᴏʏ 𝐊ʀ 𝐑ᴀʜᴀ 𝐓ᴇʟᴇ𝐒ᴄᴏᴘᴇ 𝐒ᴇ⋆⭒˚.⋆🔭",
+        " ོ༘₊⁺🇮🇳 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐈ɴᴅɪᴀ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇮🇳 ₊⁺⋆.˚",
+        " ོ༘₊⁺🇯🇵 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐉ᴀᴘᴀɴ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇯🇵 ₊⁺⋆.˚",
+        " ₊⁺🇺🇸 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐔𝐒𝐀 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇺🇸 ₊⁺⋆.˚",
+        " ོ༘₊⁺🇬🇧 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐔𝐊 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇬🇧 ₊⁺⋆.˚",
+        " ོ༘₊⁺🇰🇷 ₊⁺⋆.˚𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐊ᴏʀᴇᴀ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇰🇷 ₊⁺⋆.˚",
+    ]
     GAALI_LIST = [
         "Abbe teri maa ki chut ko kutte se katva dunga randi k pille 😡😠😤",
         "teri behn ki chut mai set top box ghusa dunga mai madarchod 😳",
@@ -521,7 +600,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         "डालते ही झड़ गए सब, टिका न कोई भी फूल गले में मेरे हार के !\nदर्द उनको हुआ तो निकाल लिया मैंने, काँटा जो चुभा पैरों में सरकार के !",
         "हम उस बेवफा से क्या दिल लगा बैठे,\nखली फाट अपनी सुकून की माँ चुदा बैठे।",
     ]
-
     reply_texts = [
         "𝐊ʏᴀ 𝐑ᴇ 𝐑ᴀɴᴅɪᴋᴇ 𝐂ᴏᴏʟ 𝐁ᴀɴᴇɢᴀ 𝐓ᴜ 𝐂ʜᴀʟ 𝐀ʙ 𝐂ʜᴜᴅ 𝐀ᴘɴᴇ 𝐁ᴀᴀᴘ 𝐒𝐢𝐝 𝐒ᴇ - 🦢💘",
         "𝐊ɪ 𝐌ᴀᴀ 𝐌ᴀʀʀ 𝐆ᴀʏɪ 𝐘ᴀᴀʀ - 𝐉ᴀɪ 𝐒𝐢𝐝 ! 🌙",
@@ -539,16 +617,13 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         "try maa hagte hue paad mari -#😹🔥🥀",
         "𝐓ᴇʀɪ 𝐌ᴜᴍᴍʏ 𝐂ʜᴏᴅ 𝐃ɪ 𝐒𝐢𝐝 𝐍ᴇ 𝐁ᴡᴀʜᴀʜᴀʜᴀ ⚜",
     ]
-
     rr_texts = GAALI_LIST.copy()
-
     fun_texts = [
         "तेरे मां के दूदू के बीच मेरा lund fas gaya oops 🤪（ ͜.🍆 ͜.）",
         "𝐓ᴇʀʏ 𝐁ʜᴇ𝐍 𝐊ᴇ ( ͜. ㅅ ͜. )🥛 ʏᴜᴍᴍʏ ",
         "𓂃☁︎ 𓂃𝐒ɪᴅᴇ 𝐇ᴀᴛ 𝐆ᴜʟᴀᴍ 𝐓ᴇʀʏ 𝐌ᴀᴀ 𝐊ᴏ 𝐂ʜᴏᴅɴᴇ  मेरी रेलगाड़ी आ रही .-'🚂-'.ᯓᡣ𐭩______ 𓂃☁︎ 𓂃",
         "⋆⭒˚.⋆🔭 𝐒ʜᴜᴛ 𝐔ᴘ 𝐑ᴀɴᴅɪᴋᴇ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ɪ 𝐂ʜᴜᴅᴀɪ 𝐄ɴᴊᴏʏ 𝐊ʀ 𝐑ᴀʜᴀ 𝐓ᴇʟᴇ𝐒ᴄᴏᴘᴇ 𝐒ᴇ⋆⭒˚.⋆🔭",
     ]
-
     flag_texts = [
         " ོ༘₊⁺🇮🇳 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐈ɴᴅɪᴀ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇮🇳 ₊⁺⋆.˚",
         " ོ༘₊⁺🇯🇵 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐉ᴀᴘᴀɴ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇯🇵 ₊⁺⋆.˚",
@@ -557,7 +632,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         " ོ༘₊⁺🇰🇷 ₊⁺⋆.˚𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐊ᴏʀᴇᴀ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇰🇷 ₊⁺⋆.˚",
         " ོ༘₊⁺🇩🇪 ₊⁺⋆.˚ 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊ᴇ 𝐒ᴀᴛʜ 𝐒𝐢𝐝 𝐁ᴀᴀᴘ 𝐀ᴜʀ 𝐆ᴇʀᴍᴀɴʏ 𝐖ᴀʟᴇ 𝐁ʜɪ 𝐂ʜɪʟʟ 𝐊ᴀʀ 𝐑ʜᴇ ོ༘₊⁺🇩🇪 ₊⁺⋆.˚",
     ]
-
     heart_replies = [
         "𓂃˖˳·˖ ִֶָ ⋆❤️͙⋆ ִֶָ˖·˳˖𓂃 ִֶָ⁀➴༯ sꪶꪖꪜꫀ ִֶָ. ..𓂃 ࣪ ִֶָ🌈་༘࿐ 𝗟𝗡𝗗 𝗖𝗛𝗢𝗢𝗦 -/- ⋆˚❤️ ݁˖⭑.ᐟ",
         "𓂃˖˳·˖ ִֶָ ⋆🧡͙⋆ ִֶָ˖·˳˖𓂃 ִֶָ⁀➴༯ sꪶꪖꪜꫀ ִֶָ. ..𓂃 ࣪ ִֶָ🌈་༘࿐ 𝗟𝗡𝗗 𝗖𝗛𝗢𝗢𝗦 -/- ⋆˚🧡 ݁˖⭑.ᐟ",
@@ -565,7 +639,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         "𓂃˖˳·˖ ִֶָ ⋆💚͙⋆ ִֶָ˖·˳˖𓂃 ִֶָ⁀➴༯ sꪶꪖꪜꫀ ִֶָ. ..𓂃 ࣪ ִֶָ🌈་༘࿐ 𝗟𝗡𝗗 𝗖𝗛𝗢𝗢𝗦 -/- ⋆˚💚 ݁˖⭑.ᐟ",
         "𓂃˖˳·˖ ִֶָ ⋆💙͙⋆ ִֶָ˖·˳˖𓂃 ִֶָ⁀➴༯ sꪶꪖꪜꫀ ִֶָ. ..𓂃 ࣪ ִֶָ🌈་༘࿐ 𝗟𝗡𝗗 𝗖𝗛𝗢𝗢𝗦 -/- ⋆˚💙 ݁˖⭑.ᐟ",
     ]
-
     attack_list = [
         "⚔️ Teri aukat nahi mujhse ladhne ki randike 😂🔥",
         "💥 Chal bhaag yahan se chutiye warna maar khayega 🤣⚔️",
@@ -577,29 +650,13 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         "💥 Beta ye territory meri hai nikal yahan se 🏴‍☠️⚡",
         "🗡️ Aukaat hai toh saamne aa nahi toh chup baith 😈💀",
         "⚡ Tu keyboard warrior hai asli mard nahi 😂👊",
-        "🔥 Teri maa ne bhi bola tera baap chahiye 😹💔",
-        "💥 Chal hat yahan se chota baccha 🤣👋",
-        "⚔️ Mujhe gaali de ke dekh kya hoga teri life mein 😈⚡",
-        "💀 Bhai seedha bol de surrender karega ya maar khayega 😎🔥",
-        "🗡️ Attack karta hoon toh block nahi hoga tera 😡⚔️",
-        "⚡ Yeh game mein nahi real life mein bhi kaatenge tujhe 💪😤",
-        "🔥 Tera confidence dekh ke hansi aati hai yaar 😂💥",
-        "💥 Andha hai ya dikhta nahi kaun boss hai yahan 👑⚔️",
-        "⚔️ Teri har gaali pe 10 gaaliyan waapis aayengi 😈🔥",
-        "💀 Beta peeth nahi dikhana mujhe — coward 🏃‍♂️😂",
     ]
-
     roast_list = [
         "🔥 Teri zindagi ek bakwas webseries ki tarah hai — 1 season mein flop 😂📺",
         "🤣 Bhai teri personality ek sada hua pyaz jaisi hai — khole toh aansu aaye 🧅💀",
         "😹 Tu itna bura lagta hai ke teri photo dekh ke mosquito bhi bhaag jata hai 🦟😂",
         "🔥 Teri maa ne bhi socha hoga — yaar galti ho gayi 😹👶",
         "🤣 Tujhe dekh ke pata chalta hai — darr darr ke jeena kya hota hai 😂💀",
-        "😹 Beta tu Google Maps pe search kare toh bhi worthless aayega 🗺️😈",
-        "🔥 Teri iq level negative hai — calculator mein error aata hai 🧮😂",
-        "🤣 Tu chhata hua papad hai — touch karte hi toot gaya 😹🔥",
-        "😹 Bhai teri aukat itni hai ke mirror bhi muh fer leta hai 🪞😂",
-        "🔥 Teri personality dekh ke AI bhi depressed ho gaya hoga 🤖😹",
     ]
 
     all_texts = reply_texts + rr_texts + fun_texts + flag_texts + heart_replies + attack_list + roast_list
@@ -626,7 +683,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
             self.boost_mode = bool(cfg_data.get("boost_mode", False))
             self.critical_mode = bool(cfg_data.get("critical_mode", False))
 
-            # Ephemeral runtime state
             self.warnings = {}
             self.active_tasks = {}
             self.auto_delete_chats = {}
@@ -711,8 +767,7 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
             self.autoswipe_active.clear()
             self.raid_active.clear()
 
-    saved_slot_cfg = db.get_slot_state(user_id, slot)
-    state = LocalBotState(saved_slot_cfg)
+    state = LocalBotState(db.get_slot_state(user_id, slot))
     client._sid_state = state
 
     async def is_authorized(event):
@@ -814,7 +869,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
             delay=delay,
         )
 
-    # ------------------------- BACKGROUND GUARDS -------------------------
     async def smart_mute(chat_id, target_uid):
         if not target_uid or target_uid == user_id or state.is_user_safe(target_uid):
             return
@@ -835,11 +889,9 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
 
     @client.on(events.NewMessage(incoming=True))
     async def auto_delete_handler(event):
-        if not state.bot_on:
+        if not state.bot_on or not state.auto_delete_chats.get(event.chat_id, False):
             return
         chat_id = event.chat_id
-        if not state.auto_delete_chats.get(chat_id, False):
-            return
         if hasattr(event, "action") and event.action is not None:
             try:
                 await asyncio.sleep(state.delete_delay)
@@ -978,7 +1030,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
             except Exception:
                 pass
 
-    # ------------------------- BASE & ALIVE COMMANDS -------------------------
     @command("alive")
     async def cmd_alive(event):
         up = int(time.time() - state.metrics["start"])
@@ -1029,10 +1080,7 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
     @command("echo")
     async def cmd_echo(event):
         args = event.raw_text.split(maxsplit=1)
-        if len(args) > 1:
-            await event.reply(args[1])
-        else:
-            await event.reply("ℹ️ Usage: `.echo <text>`")
+        await event.reply(args[1] if len(args) > 1 else "ℹ️ Usage: `.echo <text>`")
 
     @command("stats")
     async def cmd_stats(event):
@@ -1084,7 +1132,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         else:
             await event.respond("ℹ️ React mode is not active here.")
 
-    # ------------------------- ATTACK & ROAST COMMANDS -------------------------
     @command("attack")
     async def cmd_attack(event):
         user = await get_target(event)
@@ -1105,7 +1152,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         else:
             await send_paced(event.chat_id, line)
 
-    # ------------------------- EVENT-DRIVEN RAID COMMANDS -------------------------
     async def start_raid(event, text_list, raid_type):
         user = await get_target(event)
         if not user:
@@ -1127,10 +1173,7 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
                 stopped = True
             if not state.raid_active[chat_id]:
                 del state.raid_active[chat_id]
-        if stopped:
-            await event.reply(f"✅ {raid_type.capitalize()} raid stopped.")
-        else:
-            await event.reply(f"ℹ️ No active {raid_type} raid in this chat.")
+        await event.reply(f"✅ {raid_type.capitalize()} raid stopped." if stopped else f"ℹ️ No active {raid_type} raid in this chat.")
 
     @command("reply")
     async def cmd_reply(event):
@@ -1267,7 +1310,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         else:
             await event.reply("ℹ️ No active SID raid.")
 
-    # ------------------------- SPRAY COMMANDS -------------------------
     async def spray_task(chat_id, text, count, delay):
         try:
             for _ in range(count):
@@ -1397,7 +1439,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         else:
             await event.reply("ℹ️ No active spray.")
 
-    # ------------------------- ADVANCED SPAM -------------------------
     @command("advspam")
     async def advspam_cmd(event):
         args = event.text.strip().split(None, 2)
@@ -1405,8 +1446,7 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
             return await event.respond("**Usage:** `.advspam <mode> <text>`\n**Modes:** fast, medium, slow, burst, random, tsunami, nightmare")
         mode, text = args[1].lower(), args[2]
         chat_id = event.chat_id
-        valid_modes = ["fast", "medium", "slow", "burst", "random", "tsunami", "nightmare"]
-        if mode not in valid_modes:
+        if mode not in ["fast", "medium", "slow", "burst", "random", "tsunami", "nightmare"]:
             return await event.respond("❌ **Invalid mode!**")
 
         task_key = f"advspam_{chat_id}"
@@ -1470,7 +1510,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
     async def spam_alias(event):
         await advspam_cmd(event)
 
-    # ------------------------- TEXT MANAGER (PERSISTED) -------------------------
     @command("addtext")
     async def cmd_addtext(event):
         args = event.raw_text.split(maxsplit=1)
@@ -1525,7 +1564,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         state.persist(user_id, slot)
         await event.reply("✅ All saved texts cleared from slot storage.")
 
-    # ------------------------- FAST GC (PERSISTED) -------------------------
     @command("fastgc")
     async def cmd_fastgc(event):
         raw = event.raw_text.strip()
@@ -1540,7 +1578,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         state.persist(user_id, slot)
         await event.reply(f"✅ Fast GC saved: trigger '{state.fast_gc_trigger}' → template '{state.fast_gc_template}'")
 
-    # ------------------------- ADMIN & MODERATION COMMANDS -------------------------
     @command("mute")
     async def cmd_mute(event):
         user = await get_user_from_arg(event)
@@ -1710,7 +1747,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         except Exception as e:
             await event.reply(f"❌ Purge failed: {e}")
 
-    # ------------------------- MENUS (STAR & SYMBOL STYLED) -------------------------
     @command("menu")
     async def cmd_menu(event):
         menu = """
@@ -1796,7 +1832,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
     async def cmd_help(event):
         await cmd_menu(event)
 
-    # ------------------------- FLOW BOT (PERSISTED) -------------------------
     async def swipe_loop(chat_id, text):
         try:
             for _ in range(state.flow_count):
@@ -1850,7 +1885,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
         except Exception:
             await event.reply("⚠️ Invalid count.")
 
-    # ------------------------- BEAUTIFICATION -------------------------
     BANNER = r"""
   ╔═╗╦ ╔╦╗
   ╚═╗║ ║║║
@@ -1878,7 +1912,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
     async def cmd_banner(event):
         await event.reply(f"`{BANNER}`")
 
-    # ------------------------- ADVANCED TOOLS -------------------------
     @command("sabchup")
     async def sabchup_cmd(event):
         state.auto_delete_chats[event.chat_id] = True
@@ -2349,7 +2382,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
                 if os.path.exists(file_name):
                     os.remove(file_name)
 
-    # ------------------------- UTILITIES -------------------------
     @command("id")
     async def cmd_id(event):
         args = event.raw_text.split(maxsplit=1)
@@ -2577,71 +2609,36 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
             except Exception as e:
                 logger.warning(f"Auto-reply failed: {e}")
 
-    # ------------------------- FUN -------------------------
     motivation_quotes = [
         "Believe you can and you're halfway there. – Theodore Roosevelt",
         "The only way to do great work is to love what you do. – Steve Jobs",
         "Success is not final, failure is not fatal: it is the courage to continue that counts. – Winston Churchill",
-        "The future belongs to those who believe in the beauty of their dreams. – Eleanor Roosevelt",
-        "It does not matter how slowly you go as long as you do not stop. – Confucius",
     ]
+    truths = ["What is the biggest lie you've ever told?", "Who is your secret crush?"]
+    dares = ["Do 20 push-ups right now.", "Send a random emoji to your last chat."]
+    shayaris = ["तुम्हें देखा तो ये ख़याल आया,\nज़िन्दगी धूप, तुम घना साया।", "तेरी यादों में बीती है रात,\nसुबह हुई तो फिर से तेरी बात।"]
+    jokes = ["Why don't scientists trust atoms? Because they make up everything!", "What do you call fake spaghetti? An impasta!"]
+    quotes = ["In the middle of difficulty lies opportunity. – Einstein", "Be the change you wish to see in the world. – Gandhi"]
 
     @command("motivate")
     async def cmd_motivate(event):
         await event.reply(f"💪 **Motivation** : {random.choice(motivation_quotes)}")
 
-    truths = [
-        "What is the biggest lie you've ever told?",
-        "Have you ever cheated on a test?",
-        "What is the most embarrassing thing you've done in public?",
-        "Who is your secret crush?",
-        "Have you ever lied to your best friend?",
-    ]
-
     @command("truth")
     async def cmd_truth(event):
         await event.reply(f"🔮 **Truth** : {random.choice(truths)}")
-
-    dares = [
-        "Do 20 push-ups right now.",
-        "Sing the national anthem loudly.",
-        "Send a random emoji to your last chat.",
-        "Speak in a British accent for the next 5 minutes.",
-        "Swap your profile picture with a meme for an hour.",
-    ]
 
     @command("dare")
     async def cmd_dare(event):
         await event.reply(f"⚡ **Dare** : {random.choice(dares)}")
 
-    shayaris = [
-        "तुम्हें देखा तो ये ख़याल आया,\nज़िन्दगी धूप, तुम घना साया।",
-        "मोहब्बत की राहें मुश्किल हैं,\nफिर भी हमने ये राह चुनी है।",
-        "तेरी यादों में बीती है रात,\nसुबह हुई तो फिर से तेरी बात।",
-        "तेरे बिना दिल है बेकरार,\nमाँग ले मुझसे हर बार प्यार।",
-    ]
-
     @command("shayari")
     async def cmd_shayari(event):
         await event.reply(f"💕 **Shayari** :\n{random.choice(shayaris)}")
 
-    jokes = [
-        "Why don't scientists trust atoms? Because they make up everything!",
-        "What do you call a bear with no teeth? A gummy bear!",
-        "Why did the scarecrow win an award? Because he was outstanding in his field!",
-        "What do you call fake spaghetti? An impasta!",
-    ]
-
     @command("joke")
     async def cmd_joke(event):
         await event.reply(f"😂 **Joke** : {random.choice(jokes)}")
-
-    quotes = [
-        "The only limit to our realization of tomorrow is our doubts of today. – FDR",
-        "In the middle of difficulty lies opportunity. – Einstein",
-        "Do or do not. There is no try. – Yoda",
-        "Be the change you wish to see in the world. – Gandhi",
-    ]
 
     @command("quote")
     async def cmd_quote(event):
@@ -2652,7 +2649,6 @@ def register_userbot_engine(client: TelegramClient, user_id: int, slot: int = 0,
 #   RUNNER MANAGER + PROCESS_MANAGER.JSON SYNC
 # ════════════════════════════════════════════════════════════════════════════════
 def sync_process_json():
-    """Writes process_manager.json tracking all active userbot processes, API IDs, and flood metrics."""
     with _runtime_lock:
         processes = {}
         for (uid_s, slot_s), rt in active_runtimes.items():
@@ -2710,7 +2706,6 @@ def _run_telethon_client(uid, slot, api_id, api_hash, session_string, ready_even
         sync_process_json()
         result_holder["ok"] = True
         ready_event.set()
-        logger.info(f"Userbot started for user {uid} (slot {slot}) using dedicated API ID {api_id}")
         loop.run_until_complete(client.run_until_disconnected())
     except Exception as e:
         logger.error(f"Userbot thread error ({key}): {e}")
@@ -2801,7 +2796,7 @@ sync_process_json()
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-#   FONT STYLES
+#   FONT STYLES & HELPERS
 # ════════════════════════════════════════════════════════════════════════════════
 def bold_serif(t: str) -> str:
     res = ""
@@ -2910,9 +2905,6 @@ TOP = "╔═══════════════════════�
 BOT = "╚══════════════════════════╝"
 
 
-# ════════════════════════════════════════════════════════════════════════════════
-#   HELPERS & BOT COMMANDS
-# ════════════════════════════════════════════════════════════════════════════════
 def is_owner(uid):
     return uid == OWNER_ID
 
@@ -2934,7 +2926,6 @@ def _phone_label(acct: dict) -> str:
 
 
 def _resolve_acct_api(uid, acct: dict) -> tuple[int, str]:
-    """Resolves account's dedicated API credentials, falling back to user's saved API or default."""
     if acct.get("api_id") and acct.get("api_hash"):
         return int(acct["api_id"]), str(acct["api_hash"])
     u_api = db.get_user_api(uid)
@@ -2948,7 +2939,7 @@ async def owner_only(update: Update) -> bool:
         await update.message.reply_text(
             f"{TOP}\n║  🔒  {bold_serif('Access Denied')}  🔒  ║\n{BOT}\n\n"
             f"{script('This command is restricted to')}\n👑 {sans_bold('Owners Only')}",
-            parse_mode=ParseMode.MARKDOWN,
+            parse_mode=ParseMode.HTML,
         )
         return False
     return True
@@ -2958,8 +2949,8 @@ async def premium_only(update: Update) -> bool:
     if not is_premium(update.effective_user.id):
         await update.message.reply_text(
             f"🌟 {bold_serif('Premium Required')}\n\n"
-            f"📩 {mono('Contact:')} {SUPPORT_USERNAME}",
-            parse_mode=ParseMode.MARKDOWN,
+            f"📩 {mono('Contact:')} {esc(SUPPORT_USERNAME)}",
+            parse_mode=ParseMode.HTML,
         )
         return False
     return True
@@ -2967,7 +2958,9 @@ async def premium_only(update: Update) -> bool:
 
 async def check_blocked(update: Update) -> bool:
     if db.is_blocked(update.effective_user.id):
-        await update.message.reply_text(f"🚫 {bold_serif('You have been Blocked')}", parse_mode=ParseMode.MARKDOWN)
+        msg = update.effective_message
+        if msg:
+            await msg.reply_text(f"🚫 {bold_serif('You have been Blocked')}", parse_mode=ParseMode.HTML)
         return False
     return True
 
@@ -2981,6 +2974,9 @@ async def cleanup_pending(uid: int):
             pass
 
 
+# ════════════════════════════════════════════════════════════════════════════════
+#   START MENU WITH COLORED & ANIMATED INLINE BUTTONS
+# ════════════════════════════════════════════════════════════════════════════════
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_blocked(update):
         return
@@ -3000,9 +2996,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else f"\n⚪ {fraktur('Userbot')}: {italic_serif('Not hosted yet')}"
     )
     api_line = (
-        f"\n🔑 {fraktur('Personal API')} : `{u_api['api_id']}` (Dedicated)"
+        f"\n🔑 {fraktur('Personal API')} : <code>{u_api['api_id']}</code> (Dedicated)"
         if u_api
-        else f"\n🔑 {fraktur('Personal API')} : _Not set (asked on /host)_"
+        else f"\n🔑 {fraktur('Personal API')} : <i>Not set (asked on /host)</i>"
     )
 
     welcome_video = db.get_welcome_video()
@@ -3015,38 +3011,39 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.warning(f"Failed to send welcome video: {e}")
 
+    # Colorful Bot API 9.4 Inline Buttons with Animated Custom Emoji Logos
     keyboard = [
-        [InlineKeyboardButton("🚀  𝗛𝗼𝘀𝘁 𝗠𝘆 𝗨𝘀𝗲𝗿𝗯𝗼𝘁", callback_data="host")],
+        [styled_btn("𝗛𝗼𝘀𝘁 𝗠𝘆 𝗨𝘀𝗲𝗿𝗯𝗼𝘁", "host", style="success", icon_key="host")],
         [
-            InlineKeyboardButton("📋  𝗠𝗮𝘀𝘁𝗲𝗿 𝗖𝗼𝗺𝗺𝗮𝗻𝗱𝘀", callback_data="commands"),
-            InlineKeyboardButton("🌊  𝗙𝗹𝗼𝘄 𝗠𝗲𝗻𝘂", callback_data="flow_menu"),
+            styled_btn("𝗠𝗮𝘀𝘁𝗲𝗿 𝗖𝗼𝗺𝗺𝗮𝗻𝗱𝘀", "commands", style="primary", icon_key="commands"),
+            styled_btn("𝗙𝗹𝗼𝘄 𝗠𝗲𝗻𝘂", "flow_menu", style="primary", icon_key="flow"),
         ],
         [
-            InlineKeyboardButton("📊  𝗦𝘁𝗮𝘁𝘂𝘀", callback_data="status"),
-            InlineKeyboardButton("🗑️  𝗟𝗼𝗴𝗼𝘂𝘁", callback_data="menu_logout"),
+            styled_btn("𝗦𝘁𝗮𝘁𝘂𝘀", "status", style="success", icon_key="status"),
+            styled_btn("𝗟𝗼𝗴𝗼𝘂𝘁", "menu_logout", style="danger", icon_key="logout"),
         ],
         [
-            InlineKeyboardButton("📞  𝗦𝘂𝗽𝗽𝗼𝗿𝘁", callback_data="support"),
-            InlineKeyboardButton("❓  𝗛𝗲𝗹𝗽 & 𝗚𝘂𝗶𝗱𝗲", callback_data="help"),
+            styled_btn("𝗦𝘂𝗽𝗽𝗼𝗿𝘁", "support", style="primary", icon_key="support"),
+            styled_btn("𝗛𝗲𝗹𝗽 & 𝗚𝘂𝗶𝗱𝗲", "help", icon_key="help"),
         ],
     ]
     if is_owner(uid):
         keyboard.append([
-            InlineKeyboardButton("👥  𝗔𝗹𝗹 𝗔𝗰𝗰𝗼𝘂𝗻𝘁𝘀", callback_data="owner_all_accounts"),
-            InlineKeyboardButton("📂  𝗦𝗲𝘀𝘀𝗶𝗼𝗻𝘀 𝗝𝗦𝗢𝗡", callback_data="owner_sessions_json"),
+            styled_btn("𝗔𝗹𝗹 𝗔𝗰𝗰𝗼𝘂𝗻𝘁𝘀", "owner_all_accounts", style="primary", icon_key="accounts"),
+            styled_btn("𝗦𝗲𝘀𝘀𝗶𝗼𝗻𝘀 𝗝𝗦𝗢𝗡", "owner_sessions_json", style="success", icon_key="json"),
         ])
         keyboard.append([
-            InlineKeyboardButton("📢  𝗕𝗿𝗼𝗮𝗱𝗰𝗮𝘀𝘁", callback_data="broadcast_menu"),
-            InlineKeyboardButton("⚙️  𝗦𝗲𝘁𝘁𝗶𝗻𝗴𝘀", callback_data="settings_menu"),
+            styled_btn("𝗕𝗿𝗼𝗮𝗱𝗰𝗮𝘀𝘁", "broadcast_menu", style="danger", icon_key="broadcast"),
+            styled_btn("𝗦𝗲𝘁𝘁𝗶𝗻𝗴𝘀", "settings_menu", icon_key="settings"),
         ])
 
     text = (
-        f"👑 **SID PREMIUM USERBOT ARCHITECTURE** 👑\n"
+        f"👑 <b>SID PREMIUM USERBOT ARCHITECTURE</b> 👑\n"
         f"{DIV}\n"
-        f"✨ Welcome back, {bold_serif(name)}!\n\n"
-        f"» **Engine:** `v7.0-SID-FINAL`\n"
-        f"» **Status:** `ONLINE & FLOOD-FREE`\n\n"
-        f"🪪 {fraktur('Your ID')} : `{uid}`"
+        f"✨ Welcome back, {bold_serif(esc(name))}!\n\n"
+        f"» <b>Engine:</b> <code>v7.0-SID-FINAL</code>\n"
+        f"» <b>Status:</b> <code>ONLINE & FLOOD-FREE</code>\n\n"
+        f"🪪 {fraktur('Your ID')} : <code>{uid}</code>"
         f"{api_line}"
         f"{status_line}\n\n"
         f"{italic_serif('Select an option below')} 👇"
@@ -3059,21 +3056,69 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_setbtnicon(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Owner command: Reply to a message with an animated custom emoji to bind it to a button."""
+    if not await owner_only(update):
+        return
+    valid_keys = ", ".join(sorted(DEFAULT_BTN_ICONS.keys()))
+    if not context.args:
+        return await update.message.reply_text(
+            f"🎨 <b>Usage:</b> Reply to an animated custom emoji with <code>/setbtnicon <key></code>\n\n"
+            f"<b>Available keys:</b> <code>{esc(valid_keys)}</code>\n"
+            f"Use <code>/setbtnicon <key> off</code> to remove an icon.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    key = context.args[0].lower()
+    if key not in DEFAULT_BTN_ICONS:
+        return await update.message.reply_text(
+            f"❌ Unknown key <code>{esc(key)}</code>.\nValid keys: <code>{esc(valid_keys)}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    if len(context.args) > 1 and context.args[1].lower() == "off":
+        db.set_btn_icon(key, None)
+        return await update.message.reply_text(f"🗑️ Removed animated button icon for <code>{esc(key)}</code>.", parse_mode=ParseMode.HTML)
+
+    reply = update.message.reply_to_message
+    custom_id = None
+    if reply and reply.entities:
+        for ent in reply.entities:
+            if getattr(ent, "custom_emoji_id", None):
+                custom_id = ent.custom_emoji_id
+                break
+    if not custom_id and len(context.args) > 1 and context.args[1].isdigit():
+        custom_id = context.args[1]
+
+    if not custom_id:
+        return await update.message.reply_text(
+            "⚠️ Reply to a message containing an <b>animated custom emoji</b> or pass its numeric ID.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    db.set_btn_icon(key, custom_id)
+    demo_kb = InlineKeyboardMarkup([[styled_btn(f"Preview: {key.upper()}", "noop", style="primary", icon_key=key)]])
+    await update.message.reply_text(
+        f"✅ Updated animated button icon for <code>{esc(key)}</code> → <code>{custom_id}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=demo_kb,
+    )
+
+
 async def cmd_setanimepfp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await owner_only(update):
         return
     reply = update.message.reply_to_message
     if not reply or not reply.photo:
         return await update.message.reply_text(
-            "🖼️ Reply to an anime photo with `/setanimepfp` to set it as the deployment header PFP.",
-            parse_mode=ParseMode.MARKDOWN,
+            "🖼️ Reply to an anime photo with <code>/setanimepfp</code> to set it as the deployment header PFP.",
+            parse_mode=ParseMode.HTML,
         )
-    file_id = reply.photo[-1].file_id
-    db.set_anime_pfp(file_id)
+    db.set_anime_pfp(reply.photo[-1].file_id)
     await send_anime_card(
         context.bot,
         update.effective_chat.id,
-        "✅ **Custom Anime Header PFP Updated!**\nAll deployment steps and status cards will now display this anime PFP on top.",
+        "✅ <b>Custom Anime Header PFP Updated!</b>\nAll deployment steps and status cards will now display this anime PFP on top.",
     )
 
 
@@ -3093,7 +3138,7 @@ async def cmd_setwelcomevideo(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     reply = update.message.reply_to_message
     if not reply:
-        return await update.message.reply_text(f"📽️ Reply to a video or video note with {mono('/setwelcomevideo')}", parse_mode=ParseMode.MARKDOWN)
+        return await update.message.reply_text("📽️ Reply to a video or video note with <code>/setwelcomevideo</code>", parse_mode=ParseMode.HTML)
     if reply.video:
         db.set_welcome_video({"file_id": reply.video.file_id, "is_video_note": False})
     elif reply.video_note:
@@ -3117,15 +3162,15 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     text = (
         f"❓ {double_struck('Help')} & {double_struck('Commands')}\n{DIV}\n\n"
-        f"🔹 {mono('/start')} {script('Grand Welcome Screen')}\n"
-        f"🔹 {mono('/host')} {script('Add & Deploy Account')}\n"
-        f"🔹 {mono('/setapi')} {script('Update Personal API ID & Hash')}\n"
-        f"🔹 {mono('/myaccounts')} {script('Manage All Accounts')}\n"
-        f"🔹 {mono('/status')} {script('Check All Userbots')}\n"
-        f"🔹 {mono('/restart')} {script('Restart Userbot')}\n"
-        f"🔹 {mono('/logout')} {script('Logout an Account')}\n"
-        f"🔹 {mono('/support')} {script('Contact Admin')}\n\n"
-        f"👑 Owner: `/allaccounts`, `/sessionsjson`, `/setanimepfp`, `/removeanimepfp`, `/restartall`, `/refresh`, `/sudolist`, `/setdp`, `/block`, `/unblock`, `/blockeduser`, `/stats`, `/secretfunction`, `/setwelcomevideo`, `/removewelcomevideo`, `/broadcast`, `/setbot`"
+        f"🔹 <code>/start</code> — {script('Grand Welcome Screen')}\n"
+        f"🔹 <code>/host</code> — {script('Add & Deploy Account')}\n"
+        f"🔹 <code>/setapi</code> — {script('Update Personal API ID & Hash')}\n"
+        f"🔹 <code>/myaccounts</code> — {script('Manage All Accounts')}\n"
+        f"🔹 <code>/status</code> — {script('Check All Userbots')}\n"
+        f"🔹 <code>/restart</code> — {script('Restart Userbot')}\n"
+        f"🔹 <code>/logout</code> — {script('Logout an Account')}\n"
+        f"🔹 <code>/support</code> — {script('Contact Admin')}\n\n"
+        f"👑 <b>Owner:</b> <code>/allaccounts</code>, <code>/sessionsjson</code>, <code>/setbtnicon</code>, <code>/setanimepfp</code>, <code>/removeanimepfp</code>, <code>/restartall</code>, <code>/refresh</code>, <code>/sudolist</code>, <code>/setdp</code>, <code>/block</code>, <code>/unblock</code>, <code>/blockeduser</code>, <code>/stats</code>, <code>/secretfunction</code>, <code>/setwelcomevideo</code>, <code>/removewelcomevideo</code>, <code>/broadcast</code>, <code>/setbot</code>"
     )
     await send_anime_card(context.bot, update.effective_chat.id, text)
 
@@ -3136,7 +3181,7 @@ async def cmd_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_anime_card(
         context.bot,
         update.effective_chat.id,
-        "★ **SID MASTER MENU** — Send `.alive` or `.menu` in any chat where your userbot is hosted.",
+        "★ <b>SID MASTER MENU</b> — Send <code>.alive</code> or <code>.menu</code> in any chat where your userbot is hosted.",
     )
 
 
@@ -3146,12 +3191,12 @@ async def cmd_flowmenu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_anime_card(
         context.bot,
         update.effective_chat.id,
-        "✦ **SID FLOW MENU** — Enable with `/switch` or `.switch`, then use `.swipe`, `.flowdelay`, `.flowcount`.",
+        "✦ <b>SID FLOW MENU</b> — Enable with <code>/switch</code> or <code>.switch</code>, then use <code>.swipe</code>, <code>.flowdelay</code>, <code>.flowcount</code>.",
     )
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-#   /host & /setapi — PER-USER DEDICATED API_ID + API_HASH + ANIME PFP STEPS
+#   /host & /setapi — FIXED HTML FORMATTING (NO UNDERSCORE ENTITY CRASH)
 # ════════════════════════════════════════════════════════════════════════════════
 async def cmd_setapi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_blocked(update):
@@ -3163,9 +3208,9 @@ async def cmd_setapi(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.bot,
         update.effective_chat.id,
         f"{TOP}\n║  🔑  {bold_serif('Set Personal Telegram API')}  🔑  ║\n{BOT}\n\n"
-        f"🌐 Get yours at `https://my.telegram.org` → **API Development Tools**\n"
-        f"⚡ Using your own API ID & Hash isolates your rate limits so your accounts run **flood-free**.\n\n"
-        f"📌 **Step 1:** Enter your numeric `API_ID`:\n"
+        f"🌐 Get yours at <code>https://my.telegram.org</code> → <b>API Development Tools</b>\n"
+        f"⚡ Using your own API ID & Hash isolates your rate limits so your accounts run <b>flood-free</b>.\n\n"
+        f"📌 <b>Step 1:</b> Enter your numeric <code>API_ID</code>:\n"
         f"🔴 Send /cancel to abort.",
     )
     return ASK_API_ID
@@ -3186,7 +3231,7 @@ async def cmd_host_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_anime_card(
             context.bot,
             chat_id,
-            f"📱 Account limit reached ({MAX_ACCOUNTS_PER_USER}). Use `/logout` first.",
+            f"📱 Account limit reached ({MAX_ACCOUNTS_PER_USER}). Use <code>/logout</code> first.",
         )
         return ConversationHandler.END
 
@@ -3195,7 +3240,7 @@ async def cmd_host_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_anime_card(
             context.bot,
             chat_id,
-            f"😔 Slots full ({total}/{MAX_USERBOTS}). Contact {SUPPORT_USERNAME}.",
+            f"😔 Slots full ({total}/{MAX_USERBOTS}). Contact {esc(SUPPORT_USERNAME)}.",
         )
         return ConversationHandler.END
 
@@ -3209,9 +3254,9 @@ async def cmd_host_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id,
             f"{TOP}\n║  🚀  {bold_serif('Deploy SID Userbot')}  🚀  ║\n{BOT}\n\n"
             f"🔑 {sans_bold('Step 1 of 5 — Your Personal API ID')}\n{DIV3}\n"
-            f"First-time setup requires your own `API_ID` & `API_HASH` from `https://my.telegram.org`.\n"
-            f"🛡️ Your account runs on **your own API** (zero shared load, flood-free).\n\n"
-            f"👉 Enter your numeric **API_ID** now:\n"
+            f"First-time setup requires your own <code>API_ID</code> & <code>API_HASH</code> from <code>https://my.telegram.org</code>.\n"
+            f"🛡️ Your account runs on <b>your own API</b> (zero shared load, flood-free).\n\n"
+            f"👉 Enter your numeric <b>API_ID</b> now:\n"
             f"🔴 Send /cancel to abort.",
         )
         return ASK_API_ID
@@ -3224,9 +3269,9 @@ async def cmd_host_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.bot,
         chat_id,
         f"{TOP}\n║  🚀  {bold_serif('Deploy SID Userbot')}  🚀  ║\n{BOT}\n\n"
-        f"🔑 **Dedicated API ID:** `{existing_api['api_id']}` _(use /setapi to change)_\n\n"
+        f"🔑 <b>Dedicated API ID:</b> <code>{existing_api['api_id']}</code> <i>(use /setapi to change)</i>\n\n"
         f"📱 {sans_bold('Step 1 of 3 — Phone Number')}\n{DIV3}\n"
-        f"Enter phone number in format {mono('+91XXXXXXXXXX')}.\n"
+        f"Enter phone number in format <code>+91XXXXXXXXXX</code>.\n"
         f"🔴 Send /cancel to abort.",
     )
     return ASK_PHONE
@@ -3239,7 +3284,7 @@ async def host_got_api_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_anime_card(
             context.bot,
             update.effective_chat.id,
-            "❌ Invalid `API_ID`. It must be a numeric ID from `my.telegram.org`. Try again:",
+            "❌ Invalid <code>API_ID</code>. It must be a numeric ID from <code>my.telegram.org</code>. Try again:",
         )
         return ASK_API_ID
 
@@ -3251,9 +3296,9 @@ async def host_got_api_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.bot,
         update.effective_chat.id,
         f"{TOP}\n║  🔐  {bold_serif('Personal API Hash')}  🔐  ║\n{BOT}\n\n"
-        f"✅ **API_ID:** `{raw}`\n\n"
+        f"✅ <b>API_ID:</b> <code>{esc(raw)}</code>\n\n"
         f"🗝️ {sans_bold(step_label)}\n{DIV3}\n"
-        f"Enter your 32-character **API_HASH** from `my.telegram.org`:\n"
+        f"Enter your 32-character <b>API_HASH</b> from <code>my.telegram.org</code>:\n"
         f"🔴 Send /cancel to abort.",
     )
     return ASK_API_HASH
@@ -3266,14 +3311,14 @@ async def host_got_api_hash(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_anime_card(
             context.bot,
             update.effective_chat.id,
-            "❌ Invalid `API_HASH`. Paste the exact 32-character hash from `my.telegram.org`:",
+            "❌ Invalid <code>API_HASH</code>. Paste the exact 32-character hash from <code>my.telegram.org</code>:",
         )
         return ASK_API_HASH
 
     pending = pending_logins.setdefault(uid, {})
     api_id = pending.get("api_id")
     if not api_id:
-        await send_anime_card(context.bot, update.effective_chat.id, "❌ Missing API ID. Run `/host` again.")
+        await send_anime_card(context.bot, update.effective_chat.id, "❌ Missing API ID. Run <code>/host</code> again.")
         return ConversationHandler.END
 
     db.set_user_api(uid, int(api_id), api_hash)
@@ -3284,10 +3329,10 @@ async def host_got_api_hash(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_anime_card(
             context.bot,
             update.effective_chat.id,
-            f"✅ **Personal API Saved!**\n\n"
-            f"• **API_ID:** `{api_id}`\n"
-            f"• **API_HASH:** `{api_hash[:6]}...{api_hash[-4:]}`\n\n"
-            f"🚀 Run `/host` to deploy an account on your dedicated API.",
+            f"✅ <b>Personal API Saved!</b>\n\n"
+            f"• <b>API_ID:</b> <code>{api_id}</code>\n"
+            f"• <b>API_HASH:</b> <code>{esc(api_hash[:6])}...{esc(api_hash[-4:])}</code>\n\n"
+            f"🚀 Run <code>/host</code> to deploy an account on your dedicated API.",
         )
         return ConversationHandler.END
 
@@ -3295,9 +3340,9 @@ async def host_got_api_hash(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.bot,
         update.effective_chat.id,
         f"{TOP}\n║  ✅  {bold_serif('Personal API Saved')}  ✅  ║\n{BOT}\n\n"
-        f"🔑 **Dedicated API ID:** `{api_id}`\n\n"
+        f"🔑 <b>Dedicated API ID:</b> <code>{api_id}</code>\n\n"
         f"📱 {sans_bold('Step 3 of 5 — Phone Number')}\n{DIV3}\n"
-        f"Enter your Telegram phone number in format {mono('+91XXXXXXXXXX')}.\n"
+        f"Enter your Telegram phone number in format <code>+91XXXXXXXXXX</code>.\n"
         f"🔴 Send /cancel to abort.",
     )
     return ASK_PHONE
@@ -3311,7 +3356,7 @@ async def host_got_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_anime_card(
             context.bot,
             update.effective_chat.id,
-            "❌ Invalid number. Use format `+91XXXXXXXXXX`.",
+            "❌ Invalid number. Use format <code>+91XXXXXXXXXX</code>.",
         )
         return ASK_PHONE
 
@@ -3320,13 +3365,13 @@ async def host_got_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
     api_id = pending.get("api_id") or u_api.get("api_id")
     api_hash = pending.get("api_hash") or u_api.get("api_hash")
     if not api_id or not api_hash:
-        await send_anime_card(context.bot, update.effective_chat.id, "❌ Please set your API ID & Hash first via `/host`.")
+        await send_anime_card(context.bot, update.effective_chat.id, "❌ Please set your API ID & Hash first via <code>/host</code>.")
         return ConversationHandler.END
 
     msg = await send_anime_card(
         context.bot,
         update.effective_chat.id,
-        f"⏳ **Connecting via Your Dedicated API (`{api_id}`)**...\n📨 Sending OTP to `{phone}`...",
+        f"⏳ <b>Connecting via Your Dedicated API (<code>{api_id}</code>)</b>...\n📨 Sending OTP to <code>{esc(phone)}</code>...",
     )
     try:
         client = TelegramClient(StringSession(), int(api_id), str(api_hash))
@@ -3342,18 +3387,18 @@ async def host_got_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await edit_anime_card(
             msg,
             f"{TOP}\n║  📨  {bold_serif('OTP Sent Successfully')}  📨  ║\n{BOT}\n\n"
-            f"📱 **Phone:** `{phone}` | 🔑 **API:** `{api_id}`\n\n"
-            f"📩 **Next Step — Enter Login Code**\n"
-            f"Send with spaces so Telegram doesn't block it (e.g. `1 2 3 4 5`):",
+            f"📱 <b>Phone:</b> <code>{esc(phone)}</code> | 🔑 <b>API:</b> <code>{api_id}</code>\n\n"
+            f"📩 <b>Next Step — Enter Login Code</b>\n"
+            f"Send with spaces so Telegram doesn't block it (e.g. <code>1 2 3 4 5</code>):",
         )
         return ASK_CODE
     except FloodWaitError as e:
         await cleanup_pending(uid)
-        await edit_anime_card(msg, f"⏳ Flood Wait! Retry after `{e.seconds}s`.")
+        await edit_anime_card(msg, f"⏳ Flood Wait! Retry after <code>{e.seconds}s</code>.")
         return ConversationHandler.END
     except Exception as e:
         await cleanup_pending(uid)
-        await edit_anime_card(msg, f"❌ API / Connection Error: `{str(e)[:120]}`\nCheck your `/setapi` credentials and try `/host` again.")
+        await edit_anime_card(msg, f"❌ API / Connection Error: <code>{esc(str(e)[:120])}</code>\nCheck your <code>/setapi</code> credentials and try <code>/host</code> again.")
         return ConversationHandler.END
 
 
@@ -3362,7 +3407,7 @@ async def host_got_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
     code = update.message.text.strip().replace(" ", "")
     pending = pending_logins.get(uid)
     if not pending:
-        await send_anime_card(context.bot, update.effective_chat.id, "❌ Session expired. Try `/host` again.")
+        await send_anime_card(context.bot, update.effective_chat.id, "❌ Session expired. Try <code>/host</code> again.")
         return ConversationHandler.END
 
     client: TelegramClient = pending["client"]
@@ -3371,7 +3416,7 @@ async def host_got_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
     api_id: int = pending["api_id"]
     api_hash: str = pending["api_hash"]
 
-    msg = await send_anime_card(context.bot, update.effective_chat.id, "🔐 **Verifying OTP Code...**")
+    msg = await send_anime_card(context.bot, update.effective_chat.id, "🔐 <b>Verifying OTP Code...</b>")
     try:
         await client.sign_in(phone, code, phone_code_hash=hash_)
         session_string = client.session.save()
@@ -3384,19 +3429,19 @@ async def host_got_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg,
             f"{TOP}\n║  🔒  {bold_serif('2FA Verification')}  🔒  ║\n{BOT}\n\n"
             f"🛡️ Two-Step Verification is enabled.\n"
-            f"🔑 Enter your **2FA Password** now:",
+            f"🔑 Enter your <b>2FA Password</b> now:",
         )
         return ASK_2FA
     except PhoneCodeInvalidError:
-        await edit_anime_card(msg, "❌ Wrong code. Enter again (e.g. `1 2 3 4 5`):")
+        await edit_anime_card(msg, "❌ Wrong code. Enter again (e.g. <code>1 2 3 4 5</code>):")
         return ASK_CODE
     except PhoneCodeExpiredError:
         await cleanup_pending(uid)
-        await edit_anime_card(msg, "⏳ Code expired. Run `/host` again.")
+        await edit_anime_card(msg, "⏳ Code expired. Run <code>/host</code> again.")
         return ConversationHandler.END
     except Exception as e:
         await cleanup_pending(uid)
-        await edit_anime_card(msg, f"❌ Error: `{str(e)[:120]}`")
+        await edit_anime_card(msg, f"❌ Error: <code>{esc(str(e)[:120])}</code>")
         return ConversationHandler.END
 
 
@@ -3405,7 +3450,7 @@ async def host_got_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     password = update.message.text.strip()
     pending = pending_logins.get(uid)
     if not pending:
-        await send_anime_card(context.bot, update.effective_chat.id, "❌ Session expired. Run `/host` again.")
+        await send_anime_card(context.bot, update.effective_chat.id, "❌ Session expired. Run <code>/host</code> again.")
         return ConversationHandler.END
 
     client: TelegramClient = pending["client"]
@@ -3413,7 +3458,7 @@ async def host_got_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     api_id: int = pending["api_id"]
     api_hash: str = pending["api_hash"]
 
-    msg = await send_anime_card(context.bot, update.effective_chat.id, "🔐 **Verifying 2FA Password...**")
+    msg = await send_anime_card(context.bot, update.effective_chat.id, "🔐 <b>Verifying 2FA Password...</b>")
     try:
         await client.sign_in(password=password)
         session_string = client.session.save()
@@ -3423,7 +3468,7 @@ async def host_got_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     except Exception as e:
         await cleanup_pending(uid)
-        await edit_anime_card(msg, f"❌ Wrong 2FA password: `{str(e)[:120]}`")
+        await edit_anime_card(msg, f"❌ Wrong 2FA password: <code>{esc(str(e)[:120])}</code>")
         return ConversationHandler.END
 
 
@@ -3436,13 +3481,12 @@ async def _deploy_userbot(update, context, uid, session_string, phone, api_id: i
         slot += 1
     acc_num = slot + 1
 
-    # ─── Animated Deployment Sequence (Anime PFP stays on top) ───
     frames = [
-        f"🌸 **SID ANIME DEPLOYMENT ENGINE**\n`[▰▱▱▱▱▱▱▱▱▱] 10%` — Binding Dedicated API `{api_id}`...",
-        f"⚡ **SID ANIME DEPLOYMENT ENGINE**\n`[▰▰▰▱▱▱▱▱▱▱] 30%` — Injecting Flood-Free Pacer...",
-        f"🔮 **SID ANIME DEPLOYMENT ENGINE**\n`[▰▰▰▰▰▰▱▱▱▱] 60%` — Syncing `sessions_registry.json`...",
-        f"🔥 **SID ANIME DEPLOYMENT ENGINE**\n`[▰▰▰▰▰▰▰▰▱▱] 85%` — Booting Slot `#{acc_num}` Process...",
-        f"✨ **SID ANIME DEPLOYMENT ENGINE**\n`[▰▰▰▰▰▰▰▰▰▰] 100%` — Link Established!",
+        f"🌸 <b>SID ANIME DEPLOYMENT ENGINE</b>\n<code>[▰▱▱▱▱▱▱▱▱▱] 10%</code> — Binding Dedicated API <code>{api_id}</code>...",
+        f"⚡ <b>SID ANIME DEPLOYMENT ENGINE</b>\n<code>[▰▰▰▱▱▱▱▱▱▱] 30%</code> — Injecting Flood-Free Pacer...",
+        f"🔮 <b>SID ANIME DEPLOYMENT ENGINE</b>\n<code>[▰▰▰▰▰▰▱▱▱▱] 60%</code> — Syncing <code>sessions_registry.json</code>...",
+        f"🔥 <b>SID ANIME DEPLOYMENT ENGINE</b>\n<code>[▰▰▰▰▰▰▰▰▱▱] 85%</code> — Booting Slot <code>#{acc_num}</code> Process...",
+        f"✨ <b>SID ANIME DEPLOYMENT ENGINE</b>\n<code>[▰▰▰▰▰▰▰▰▰▰] 100%</code> — Link Established!",
     ]
     for frame in frames:
         await edit_anime_card(msg, frame)
@@ -3465,18 +3509,18 @@ async def _deploy_userbot(update, context, uid, session_string, phone, api_id: i
 
         deploy_caption = (
             f"{TOP}\n║  🎉  {bold_serif('Deploy Successful')}  🎉  ║\n{BOT}\n\n"
-            f"✅ **Account Slot:** `#{acc_num}` (`{phone}`)\n"
-            f"🔑 **Dedicated API ID:** `{api_id}` _(Zero Shared Load)_\n"
-            f"🛡️ **Flood Protection:** `ACTIVE (Per-API + Pacer)`\n"
-            f"⚡ **Engine:** `v7.0-SID-FINAL`\n\n"
+            f"✅ <b>Account Slot:</b> <code>#{acc_num}</code> (<code>{esc(phone)}</code>)\n"
+            f"🔑 <b>Dedicated API ID:</b> <code>{api_id}</code> <i>(Zero Shared Load)</i>\n"
+            f"🛡️ <b>Flood Protection:</b> <code>ACTIVE (Per-API + Pacer)</code>\n"
+            f"⚡ <b>Engine:</b> <code>v7.0-SID-FINAL</code>\n\n"
             f"{DIV}\n"
-            f"🔹 Send `.alive` in any chat to verify\n"
-            f"🔹 Send `.menu` for star-styled commands\n"
-            f"🔹 Manage anytime via `/myaccounts`"
+            f"🔹 Send <code>.alive</code> in any chat to verify\n"
+            f"🔹 Send <code>.menu</code> for star-styled commands\n"
+            f"🔹 Manage anytime via <code>/myaccounts</code>"
         )
         await edit_anime_card(msg, deploy_caption)
     else:
-        await edit_anime_card(msg, f"❌ Deploy failed. Contact {SUPPORT_USERNAME}.")
+        await edit_anime_card(msg, f"❌ Deploy failed. Contact {esc(SUPPORT_USERNAME)}.")
 
 
 async def host_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3486,7 +3530,7 @@ async def host_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-#   OWNER FULL ACCOUNT & SESSION JSON MANAGEMENT (/allaccounts & /sessionsjson)
+#   OWNER FULL ACCOUNT & SESSION JSON MANAGEMENT
 # ════════════════════════════════════════════════════════════════════════════════
 async def cmd_allaccounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await owner_only(update):
@@ -3503,7 +3547,7 @@ async def _render_all_accounts(chat_id: int, bot):
     for uid_s in all_uids:
         uid = int(uid_s)
         meta = db.data.get("users", {}).get(uid_s, {})
-        uname = meta.get("first_name", "User")
+        uname = esc(meta.get("first_name", "User"))
         accts = [a for a in db.get_accounts(uid) if a.get("hosted")]
         if not accts:
             continue
@@ -3515,31 +3559,31 @@ async def _render_all_accounts(chat_id: int, bot):
             api_id, _ = _resolve_acct_api(uid, acct)
             icon = "🟢" if alive else "🔴"
             lines.append(
-                f"{icon} **{uname}** (`{uid}`) | Slot `#{slot+1}`\n"
-                f"   📱 `{_phone_label(acct)}` | 🔑 API: `{api_id}` | ⏱️ `{up}`"
+                f"{icon} <b>{uname}</b> (<code>{uid}</code>) | Slot <code>#{slot+1}</code>\n"
+                f"   📱 <code>{esc(_phone_label(acct))}</code> | 🔑 API: <code>{api_id}</code> | ⏱️ <code>{up}</code>"
             )
             toggle_btn = (
-                InlineKeyboardButton(f"⏹ Stop {uid_s}:#{slot+1}", callback_data=f"own_stop_{uid}_{slot}")
+                styled_btn(f"Stop {uid_s}:#{slot+1}", f"own_stop_{uid}_{slot}", style="danger", icon_key="logout")
                 if alive
-                else InlineKeyboardButton(f"▶️ Start {uid_s}:#{slot+1}", callback_data=f"own_start_{uid}_{slot}")
+                else styled_btn(f"Start {uid_s}:#{slot+1}", f"own_start_{uid}_{slot}", style="success", icon_key="host")
             )
             kb.append([
                 toggle_btn,
-                InlineKeyboardButton("🔄 Restart", callback_data=f"own_restart_{uid}_{slot}"),
-                InlineKeyboardButton("🗑️ Kick/Del", callback_data=f"own_del_{uid}_{slot}"),
+                styled_btn("Restart", f"own_restart_{uid}_{slot}", style="primary", icon_key="restart"),
+                styled_btn("Kick/Del", f"own_del_{uid}_{slot}", style="danger", icon_key="logout"),
             ])
 
     if not lines:
         return await send_anime_card(bot, chat_id, "📭 No users have hosted accounts yet.")
 
-    kb.append([InlineKeyboardButton("📂 Download Sessions & Process JSON", callback_data="owner_sessions_json")])
+    kb.append([styled_btn("Download Sessions & Process JSON", "owner_sessions_json", style="success", icon_key="json")])
     header = (
         f"{TOP}\n║  👑  {bold_serif('Owner Global Account Control')}  👑  ║\n{BOT}\n\n"
-        f"📦 **Total Hosted:** `{total_hosted}` | 🟢 **Running:** `{runner.running_count()}`\n{DIV}\n\n"
+        f"📦 <b>Total Hosted:</b> <code>{total_hosted}</code> | 🟢 <b>Running:</b> <code>{runner.running_count()}</code>\n{DIV}\n\n"
     )
     body = "\n\n".join(lines[:15])
     if len(lines) > 15:
-        body += f"\n\n_...and {len(lines) - 15} more in sessions_registry.json_"
+        body += f"\n\n<i>...and {len(lines) - 15} more in sessions_registry.json</i>"
 
     await send_anime_card(bot, chat_id, header + body, reply_markup=InlineKeyboardMarkup(kb))
 
@@ -3554,8 +3598,8 @@ async def _send_owner_json_files(chat_id: int, bot):
     db.sync_sessions_json()
     sync_process_json()
     for filepath, caption in [
-        (SESSIONS_JSON_FILE, "📂 **sessions_registry.json** — All users, API IDs/Hashes, session strings & slot states"),
-        (PROCESS_JSON_FILE, "⚙️ **process_manager.json** — Active threads, uptimes & flood-free pacer stats"),
+        (SESSIONS_JSON_FILE, "📂 <b>sessions_registry.json</b> — All users, API IDs/Hashes, session strings & slot states"),
+        (PROCESS_JSON_FILE, "⚙️ <b>process_manager.json</b> — Active threads, uptimes & flood-free pacer stats"),
     ]:
         if os.path.exists(filepath):
             with open(filepath, "rb") as f:
@@ -3564,7 +3608,7 @@ async def _send_owner_json_files(chat_id: int, bot):
                     document=f,
                     filename=filepath,
                     caption=caption,
-                    parse_mode=ParseMode.MARKDOWN,
+                    parse_mode=ParseMode.HTML,
                 )
 
 
@@ -3577,7 +3621,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply = update.message.reply_to_message
     text_arg = " ".join(context.args).strip()
     if not reply and not text_arg:
-        return await update.message.reply_text("Reply to a message or pass text to `/broadcast <text>`.", parse_mode=ParseMode.MARKDOWN)
+        return await update.message.reply_text("Reply to a message or pass text to <code>/broadcast <text></code>.", parse_mode=ParseMode.HTML)
 
     users = [
         int(u) for u in db.get_all_users()
@@ -3586,22 +3630,22 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not users:
         return await update.message.reply_text("⚠️ No eligible users found.")
 
-    progress = await send_anime_card(context.bot, update.effective_chat.id, f"📢 Broadcasting to `0/{len(users)}`...")
+    progress = await send_anime_card(context.bot, update.effective_chat.id, f"📢 Broadcasting to <code>0/{len(users)}</code>...")
     sent = failed = 0
     for idx, target_uid in enumerate(users, 1):
         try:
             if reply:
                 await context.bot.copy_message(chat_id=target_uid, from_chat_id=update.effective_chat.id, message_id=reply.message_id)
             else:
-                await send_anime_card(context.bot, target_uid, text_arg)
+                await send_anime_card(context.bot, target_uid, esc(text_arg))
             sent += 1
         except Exception:
             failed += 1
         await asyncio.sleep(0.05)
         if idx % 15 == 0 or idx == len(users):
-            await edit_anime_card(progress, f"📢 Broadcasting `{idx}/{len(users)}` (✅ `{sent}` | ❌ `{failed}`)")
+            await edit_anime_card(progress, f"📢 Broadcasting <code>{idx}/{len(users)}</code> (✅ <code>{sent}</code> | ❌ <code>{failed}</code>)")
 
-    await edit_anime_card(progress, f"✅ **Broadcast Complete**\nSent: `{sent}` | Failed: `{failed}` | Total: `{len(users)}`")
+    await edit_anime_card(progress, f"✅ <b>Broadcast Complete</b>\nSent: <code>{sent}</code> | Failed: <code>{failed}</code> | Total: <code>{len(users)}</code>")
 
 
 async def cmd_myaccounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3610,11 +3654,11 @@ async def cmd_myaccounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     hosted = [a for a in db.get_accounts(uid) if a.get("hosted")]
     if not hosted:
-        kb = [[InlineKeyboardButton("🚀 Host My First Userbot", callback_data="host")]]
+        kb = [[styled_btn("Host My First Userbot", "host", style="success", icon_key="host")]]
         return await send_anime_card(
             context.bot,
             update.effective_chat.id,
-            "📱 No accounts hosted yet. Use `/host`.",
+            "📱 No accounts hosted yet. Use <code>/host</code>.",
             reply_markup=InlineKeyboardMarkup(kb),
         )
 
@@ -3625,16 +3669,16 @@ async def cmd_myaccounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
         alive = runner.is_running(uid, slot)
         up = runner.get_uptime(uid, slot) if alive else "stopped"
         api_id, _ = _resolve_acct_api(uid, acct)
-        lines.append(f"{'🟢' if alive else '🔴'} **Acc #{slot+1}** — `{_phone_label(acct)}` | API `{api_id}` (`{up}`)")
+        lines.append(f"{'🟢' if alive else '🔴'} <b>Acc #{slot+1}</b> — <code>{esc(_phone_label(acct))}</code> | API <code>{api_id}</code> (<code>{up}</code>)")
         action_btn = (
-            InlineKeyboardButton(f"🔄 Restart #{slot+1}", callback_data=f"restart_acc_{slot}")
+            styled_btn(f"Restart #{slot+1}", f"restart_acc_{slot}", style="primary", icon_key="restart")
             if alive
-            else InlineKeyboardButton(f"▶️ Start #{slot+1}", callback_data=f"start_acc_{slot}")
+            else styled_btn(f"Start #{slot+1}", f"start_acc_{slot}", style="success", icon_key="host")
         )
-        kb.append([action_btn, InlineKeyboardButton(f"🗑️ Logout #{slot+1}", callback_data=f"logout_acc_{slot}")])
+        kb.append([action_btn, styled_btn(f"Logout #{slot+1}", f"logout_acc_{slot}", style="danger", icon_key="logout")])
 
     if len(hosted) < MAX_ACCOUNTS_PER_USER:
-        kb.append([InlineKeyboardButton("➕ Add Another Account", callback_data="add_acc")])
+        kb.append([styled_btn("Add Another Account", "host", style="success", icon_key="host")])
 
     await send_anime_card(
         context.bot,
@@ -3650,7 +3694,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     hosted = [a for a in db.get_accounts(uid) if a.get("hosted")]
     if not hosted:
-        return await send_anime_card(context.bot, update.effective_chat.id, "❌ No userbot found. Deploy using `/host`.")
+        return await send_anime_card(context.bot, update.effective_chat.id, "❌ No userbot found. Deploy using <code>/host</code>.")
 
     lines = []
     for acct in hosted:
@@ -3661,24 +3705,24 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         saved_cnt = len(db.get_slot_state(uid, slot).get("saved_texts", []))
         api_id, _ = _resolve_acct_api(uid, acct)
         lines.append(
-            f"{'🟢' if alive else '🔴'} **Account #{slot+1}** (`{_phone_label(acct)}`)\n"
-            f"   🔑 API ID: `{api_id}` | ⏱️ Uptime: `{up}`\n"
-            f"   📝 Saved Texts: `{saved_cnt}` | 📅 Since: `{since}`"
+            f"{'🟢' if alive else '🔴'} <b>Account #{slot+1}</b> (<code>{esc(_phone_label(acct))}</code>)\n"
+            f"   🔑 API ID: <code>{api_id}</code> | ⏱️ Uptime: <code>{up}</code>\n"
+            f"   📝 Saved Texts: <code>{saved_cnt}</code> | 📅 Since: <code>{since}</code>"
         )
 
-    await send_anime_card(context.bot, update.effective_chat.id, f"📊 **Userbot Status**\n\n" + "\n\n".join(lines))
+    await send_anime_card(context.bot, update.effective_chat.id, "📊 <b>Userbot Status</b>\n\n" + "\n\n".join(lines))
 
 
 async def _do_restart(update_or_query, uid, slot, acct):
     chat_id = update_or_query.effective_chat.id
     bot = update_or_query.get_bot()
     api_id, api_hash = _resolve_acct_api(uid, acct)
-    msg = await send_anime_card(bot, chat_id, f"🔄 Restarting Account `#{slot+1}` on Dedicated API `{api_id}`...")
+    msg = await send_anime_card(bot, chat_id, f"🔄 Restarting Account <code>#{slot+1}</code> on Dedicated API <code>{api_id}</code>...")
     ok = runner.restart_userbot(uid, slot, str(api_id), api_hash, acct.get("session_string", ""), str(uid))
     if ok:
-        await edit_anime_card(msg, f"✅ Account `#{slot+1}` restarted with saved slot settings & dedicated API `{api_id}`!")
+        await edit_anime_card(msg, f"✅ Account <code>#{slot+1}</code> restarted with saved slot settings & dedicated API <code>{api_id}</code>!")
     else:
-        await edit_anime_card(msg, f"❌ Restart failed. Contact {SUPPORT_USERNAME}.")
+        await edit_anime_card(msg, f"❌ Restart failed. Contact {esc(SUPPORT_USERNAME)}.")
 
 
 async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3687,12 +3731,12 @@ async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     hosted = [a for a in db.get_accounts(uid) if a.get("hosted")]
     if not hosted:
-        return await send_anime_card(context.bot, update.effective_chat.id, "❌ No userbot found. Use `/host` first.")
+        return await send_anime_card(context.bot, update.effective_chat.id, "❌ No userbot found. Use <code>/host</code> first.")
     if len(hosted) == 1:
         return await _do_restart(update, uid, hosted[0]["slot"], hosted[0])
 
-    kb = [[InlineKeyboardButton(f"{'🟢' if runner.is_running(uid, a['slot']) else '🔴'} Restart #{a['slot']+1} — {_phone_label(a)}", callback_data=f"restart_acc_{a['slot']}")] for a in hosted]
-    kb.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")])
+    kb = [[styled_btn(f"{'🟢' if runner.is_running(uid, a['slot']) else '🔴'} Restart #{a['slot']+1} — {_phone_label(a)}", f"restart_acc_{a['slot']}", style="primary", icon_key="restart")] for a in hosted]
+    kb.append([styled_btn("Cancel", "cancel_action", style="danger", icon_key="cancel")])
     await send_anime_card(context.bot, update.effective_chat.id, "🔄 Select account to restart:", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -3712,11 +3756,14 @@ async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await send_anime_card(context.bot, update.effective_chat.id, "❌ No active userbot to logout.")
     if len(hosted) == 1:
         slot = hosted[0]["slot"]
-        kb = [[InlineKeyboardButton("✅ Confirm Logout", callback_data=f"confirm_logout_{slot}"), InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")]]
-        return await send_anime_card(context.bot, update.effective_chat.id, f"⚠️ Logout `{_phone_label(hosted[0])}`?", reply_markup=InlineKeyboardMarkup(kb))
+        kb = [[
+            styled_btn("Confirm Logout", f"confirm_logout_{slot}", style="danger", icon_key="confirm"),
+            styled_btn("Cancel", "cancel_action", style="primary", icon_key="cancel"),
+        ]]
+        return await send_anime_card(context.bot, update.effective_chat.id, f"⚠️ Logout <code>{esc(_phone_label(hosted[0]))}</code>?", reply_markup=InlineKeyboardMarkup(kb))
 
-    kb = [[InlineKeyboardButton(f"🗑️ Logout #{a['slot']+1} — {_phone_label(a)}", callback_data=f"logout_acc_{a['slot']}")] for a in hosted]
-    kb.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")])
+    kb = [[styled_btn(f"Logout #{a['slot']+1} — {_phone_label(a)}", f"logout_acc_{a['slot']}", style="danger", icon_key="logout")] for a in hosted]
+    kb.append([styled_btn("Cancel", "cancel_action", style="primary", icon_key="cancel")])
     await send_anime_card(context.bot, update.effective_chat.id, "🗑️ Select account to logout:", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -3726,7 +3773,7 @@ async def cmd_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_anime_card(
         context.bot,
         update.effective_chat.id,
-        f"📞 **Support:** {SUPPORT_USERNAME}\nUse `/myaccounts`, `/status`, `/restart`, `/setapi`, or `/logout`.",
+        f"📞 <b>Support:</b> {esc(SUPPORT_USERNAME)}\nUse <code>/myaccounts</code>, <code>/status</code>, <code>/restart</code>, <code>/setapi</code>, or <code>/logout</code>.",
     )
 
 
@@ -3734,8 +3781,8 @@ async def cmd_supportraid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_blocked(update) or not await premium_only(update):
         return
     if not context.args:
-        return await update.message.reply_text("Usage: `/supportraid @username`", parse_mode=ParseMode.MARKDOWN)
-    await send_anime_card(context.bot, update.effective_chat.id, f"⚔️ Target registered: `{' '.join(context.args)}`")
+        return await update.message.reply_text("Usage: <code>/supportraid @username</code>", parse_mode=ParseMode.HTML)
+    await send_anime_card(context.bot, update.effective_chat.id, f"⚔️ Target registered: <code>{esc(' '.join(context.args))}</code>")
 
 
 async def cmd_restartall(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3752,7 +3799,7 @@ async def cmd_restartall(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 api_id, api_hash = _resolve_acct_api(uid, acct)
                 if runner.restart_userbot(uid, acct["slot"], str(api_id), api_hash, acct["session_string"], uid_str):
                     count += 1
-    await edit_anime_card(msg, f"✅ Restarted `{count}` userbots.")
+    await edit_anime_card(msg, f"✅ Restarted <code>{count}</code> userbots.")
 
 
 async def cmd_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3763,7 +3810,7 @@ async def cmd_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_anime_card(
         context.bot,
         update.effective_chat.id,
-        f"🔁 Running: `{runner.running_count()}` | Hosted: `{db.hosted_count()}` | Uptime: `{uptime_str()}`\n✅ `sessions_registry.json` & `process_manager.json` synced.",
+        f"🔁 Running: <code>{runner.running_count()}</code> | Hosted: <code>{db.hosted_count()}</code> | Uptime: <code>{uptime_str()}</code>\n✅ <code>sessions_registry.json</code> & <code>process_manager.json</code> synced.",
     )
 
 
@@ -3773,19 +3820,19 @@ async def cmd_sudolist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0] == "add" and len(args) > 1:
         db.add_sudo(int(args[1]))
-        return await update.message.reply_text(f"✅ Added `{args[1]}` to sudo.", parse_mode=ParseMode.MARKDOWN)
+        return await update.message.reply_text(f"✅ Added <code>{esc(args[1])}</code> to sudo.", parse_mode=ParseMode.HTML)
     if args and args[0] == "del" and len(args) > 1:
         db.remove_sudo(int(args[1]))
-        return await update.message.reply_text(f"✅ Removed `{args[1]}` from sudo.", parse_mode=ParseMode.MARKDOWN)
+        return await update.message.reply_text(f"✅ Removed <code>{esc(args[1])}</code> from sudo.", parse_mode=ParseMode.HTML)
     sudos = db.get_sudo_users()
-    await update.message.reply_text("👑 **Sudo Users:**\n" + ("\n".join(f"• `{u}`" for u in sudos) if sudos else "None"), parse_mode=ParseMode.MARKDOWN)
+    await update.message.reply_text("👑 <b>Sudo Users:</b>\n" + ("\n".join(f"• <code>{u}</code>" for u in sudos) if sudos else "None"), parse_mode=ParseMode.HTML)
 
 
 async def cmd_setdp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await owner_only(update):
         return
     if not update.message.reply_to_message or not update.message.reply_to_message.photo:
-        return await update.message.reply_text("📸 Reply to a photo with `/setdp`.", parse_mode=ParseMode.MARKDOWN)
+        return await update.message.reply_text("📸 Reply to a photo with <code>/setdp</code>.", parse_mode=ParseMode.HTML)
     photo = update.message.reply_to_message.photo[-1]
     file = await context.bot.get_file(photo.file_id)
     data = await file.download_as_bytearray()
@@ -3801,21 +3848,21 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("❌ Cannot block owner.")
     db.block_user(target)
     runner.stop_all_for_user(target)
-    await update.message.reply_text(f"🚫 Blocked `{target}` and stopped all their userbots.", parse_mode=ParseMode.MARKDOWN)
+    await update.message.reply_text(f"🚫 Blocked <code>{target}</code> and stopped all their userbots.", parse_mode=ParseMode.HTML)
 
 
 async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await owner_only(update) or not context.args:
         return
     db.unblock_user(int(context.args[0]))
-    await update.message.reply_text(f"✅ Unblocked `{context.args[0]}`.", parse_mode=ParseMode.MARKDOWN)
+    await update.message.reply_text(f"✅ Unblocked <code>{esc(context.args[0])}</code>.", parse_mode=ParseMode.HTML)
 
 
 async def cmd_blockeduser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await owner_only(update):
         return
     blocked = db.get_blocked()
-    await update.message.reply_text("🚫 **Blocked Users:**\n" + ("\n".join(f"• `{u}`" for u in blocked) if blocked else "None"), parse_mode=ParseMode.MARKDOWN)
+    await update.message.reply_text("🚫 <b>Blocked Users:</b>\n" + ("\n".join(f"• <code>{u}</code>" for u in blocked) if blocked else "None"), parse_mode=ParseMode.HTML)
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3824,8 +3871,8 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_anime_card(
         context.bot,
         update.effective_chat.id,
-        f"📊 **Bot Stats**\n• Users: `{db.user_count()}`\n• Hosted: `{db.hosted_count()}`\n"
-        f"• Running: `{runner.running_count()}`\n• Blocked: `{len(db.get_blocked())}`\n• Uptime: `{uptime_str()}`",
+        f"📊 <b>Bot Stats</b>\n• Users: <code>{db.user_count()}</code>\n• Hosted: <code>{db.hosted_count()}</code>\n"
+        f"• Running: <code>{runner.running_count()}</code>\n• Blocked: <code>{len(db.get_blocked())}</code>\n• Uptime: <code>{uptime_str()}</code>",
     )
 
 
@@ -3833,8 +3880,8 @@ async def cmd_secretfunction(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not await owner_only(update):
         return
     await update.message.reply_text(
-        "🔐 Owner commands: `/allaccounts`, `/sessionsjson`, `/setanimepfp`, `/removeanimepfp`, `/sudolist`, `/block`, `/unblock`, `/blockeduser`, `/restartall`, `/refresh`, `/stats`, `/setdp`, `/setwelcomevideo`, `/removewelcomevideo`, `/broadcast`, `/setbot`.",
-        parse_mode=ParseMode.MARKDOWN,
+        "🔐 <b>Owner commands:</b> <code>/allaccounts</code>, <code>/sessionsjson</code>, <code>/setbtnicon</code>, <code>/setanimepfp</code>, <code>/removeanimepfp</code>, <code>/sudolist</code>, <code>/block</code>, <code>/unblock</code>, <code>/blockeduser</code>, <code>/restartall</code>, <code>/refresh</code>, <code>/stats</code>, <code>/setdp</code>, <code>/setwelcomevideo</code>, <code>/removewelcomevideo</code>, <code>/broadcast</code>, <code>/setbot</code>.",
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -3842,10 +3889,10 @@ async def cmd_setbot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await owner_only(update):
         return
     if not context.args or context.args[0].lower() not in ["on", "off"]:
-        return await update.message.reply_text(f"Bot is currently `{'ON' if db.is_bot_on() else 'OFF'}`. Usage: `/setbot on|off`", parse_mode=ParseMode.MARKDOWN)
+        return await update.message.reply_text(f"Bot is currently <code>{'ON' if db.is_bot_on() else 'OFF'}</code>. Usage: <code>/setbot on|off</code>", parse_mode=ParseMode.HTML)
     new_state = context.args[0].lower() == "on"
     db.set_bot_settings({"is_on": new_state})
-    await update.message.reply_text(f"✅ Bot set to `{'ON' if new_state else 'OFF'}`.", parse_mode=ParseMode.MARKDOWN)
+    await update.message.reply_text(f"✅ Bot set to <code>{'ON' if new_state else 'OFF'}</code>.", parse_mode=ParseMode.HTML)
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3858,12 +3905,14 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     data = query.data
 
-    if data == "cancel_action":
+    if data == "noop":
+        return
+    elif data == "cancel_action":
         await edit_anime_card(query.message, "🚫 Cancelled.")
     elif data == "commands":
-        await send_anime_card(context.bot, chat_id, "★ Send `.alive` or `.menu` in your chat to open the userbot menu.")
+        await send_anime_card(context.bot, chat_id, "★ Send <code>.alive</code> or <code>.menu</code> in your chat to open the userbot menu.")
     elif data == "flow_menu":
-        await send_anime_card(context.bot, chat_id, "✦ Enable flow with `/switch` or `.switch`, then use `.swipe`.")
+        await send_anime_card(context.bot, chat_id, "✦ Enable flow with <code>/switch</code> or <code>.switch</code>, then use <code>.swipe</code>.")
     elif data == "status":
         await cmd_status(update, context)
     elif data == "menu_logout":
@@ -3882,30 +3931,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             action, target_uid, slot = parts[1], int(parts[2]), int(parts[3])
             acct = db.get_account(target_uid, slot)
             if not acct:
-                return await send_anime_card(context.bot, chat_id, f"❌ Account `{target_uid}:#{slot+1}` not found.")
+                return await send_anime_card(context.bot, chat_id, f"❌ Account <code>{target_uid}:#{slot+1}</code> not found.")
             api_id, api_hash = _resolve_acct_api(target_uid, acct)
             if action == "start":
                 ok = runner.start_userbot(target_uid, slot, str(api_id), api_hash, acct["session_string"], str(target_uid))
-                await send_anime_card(context.bot, chat_id, f"{'✅ Started' if ok else '❌ Failed'} user `{target_uid}` slot `#{slot+1}`.")
+                await send_anime_card(context.bot, chat_id, f"{'✅ Started' if ok else '❌ Failed'} user <code>{target_uid}</code> slot <code>#{slot+1}</code>.")
             elif action == "stop":
                 runner.stop_userbot(target_uid, slot)
-                await send_anime_card(context.bot, chat_id, f"⏹ Stopped user `{target_uid}` slot `#{slot+1}`.")
+                await send_anime_card(context.bot, chat_id, f"⏹ Stopped user <code>{target_uid}</code> slot <code>#{slot+1}</code>.")
             elif action == "restart":
                 ok = runner.restart_userbot(target_uid, slot, str(api_id), api_hash, acct["session_string"], str(target_uid))
-                await send_anime_card(context.bot, chat_id, f"{'🔄 Restarted' if ok else '❌ Failed'} user `{target_uid}` slot `#{slot+1}`.")
+                await send_anime_card(context.bot, chat_id, f"{'🔄 Restarted' if ok else '❌ Failed'} user <code>{target_uid}</code> slot <code>#{slot+1}</code>.")
             elif action == "del":
                 await _do_logout(target_uid, slot)
-                await send_anime_card(context.bot, chat_id, f"🗑️ Deleted & logged out user `{target_uid}` slot `#{slot+1}`.")
+                await send_anime_card(context.bot, chat_id, f"🗑️ Deleted & logged out user <code>{target_uid}</code> slot <code>#{slot+1}</code>.")
     elif data == "broadcast_menu" and is_owner(uid):
-        await send_anime_card(context.bot, chat_id, "📢 Reply to a message with `/broadcast` or use `/broadcast <text>`.")
+        await send_anime_card(context.bot, chat_id, "📢 Reply to a message with <code>/broadcast</code> or use <code>/broadcast <text></code>.")
     elif data == "settings_menu" and is_owner(uid):
         status = "ON 🟢" if db.is_bot_on() else "OFF 🔴"
-        kb = [[InlineKeyboardButton(f"Toggle Bot ({status})", callback_data="toggle_bot")]]
-        await send_anime_card(context.bot, chat_id, f"⚙️ Bot status: `{status}`", reply_markup=InlineKeyboardMarkup(kb))
+        kb = [[styled_btn(f"Toggle Bot ({status})", "toggle_bot", style="primary", icon_key="settings")]]
+        await send_anime_card(context.bot, chat_id, f"⚙️ Bot status: <code>{status}</code>", reply_markup=InlineKeyboardMarkup(kb))
     elif data == "toggle_bot" and is_owner(uid):
         new_val = not db.is_bot_on()
         db.set_bot_settings({"is_on": new_val})
-        await edit_anime_card(query.message, f"✅ Bot status updated to `{'ON 🟢' if new_val else 'OFF 🔴'}`")
+        await edit_anime_card(query.message, f"✅ Bot status updated to <code>{'ON 🟢' if new_val else 'OFF 🔴'}</code>")
     elif data.startswith("restart_acc_"):
         slot = int(data.split("_")[-1])
         acct = db.get_account(uid, slot)
@@ -3920,14 +3969,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_anime_card(context.bot, chat_id, "✅ Started!" if ok else "❌ Start failed.")
     elif data.startswith("logout_acc_"):
         slot = int(data.split("_")[-1])
-        kb = [[InlineKeyboardButton("✅ Confirm Logout", callback_data=f"confirm_logout_{slot}"), InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")]]
-        await send_anime_card(context.bot, chat_id, f"⚠️ Logout slot `#{slot+1}`?", reply_markup=InlineKeyboardMarkup(kb))
+        kb = [[
+            styled_btn("Confirm Logout", f"confirm_logout_{slot}", style="danger", icon_key="confirm"),
+            styled_btn("Cancel", "cancel_action", style="primary", icon_key="cancel"),
+        ]]
+        await send_anime_card(context.bot, chat_id, f"⚠️ Logout slot <code>#{slot+1}</code>?", reply_markup=InlineKeyboardMarkup(kb))
     elif data.startswith("confirm_logout_"):
         slot = int(data.split("_")[-1])
         await _do_logout(uid, slot)
-        await edit_anime_card(query.message, f"👋 Logged out slot `#{slot+1}` and cleared saved slot state.")
-    elif data == "add_acc":
-        await send_anime_card(context.bot, chat_id, "🚀 Send `/host` to add a new account.")
+        await edit_anime_card(query.message, f"👋 Logged out slot <code>#{slot+1}</code> and cleared saved slot state.")
 
 
 async def auto_health_check(context: ContextTypes.DEFAULT_TYPE):
@@ -3957,6 +4007,7 @@ async def post_init(application: Application):
         BotCommand("support", "Get Support"),
         BotCommand("allaccounts", "Manage All Users (Owner)"),
         BotCommand("sessionsjson", "Export Sessions & Process JSON (Owner)"),
+        BotCommand("setbtnicon", "Set Animated Button Icon (Owner)"),
         BotCommand("setanimepfp", "Set Deployment Anime PFP (Owner)"),
         BotCommand("removeanimepfp", "Reset Deployment Anime PFP (Owner)"),
     ])
@@ -4008,6 +4059,7 @@ def main():
         ("removewelcomevideo", cmd_removewelcomevideo), ("broadcast", cmd_broadcast),
         ("setbot", cmd_setbot), ("allaccounts", cmd_allaccounts), ("sessionsjson", cmd_sessionsjson),
         ("setanimepfp", cmd_setanimepfp), ("removeanimepfp", cmd_removeanimepfp),
+        ("setbtnicon", cmd_setbtnicon),
     ]:
         app.add_handler(CommandHandler(cmd, fn))
 
@@ -4017,7 +4069,7 @@ def main():
     if app.job_queue:
         app.job_queue.run_repeating(auto_health_check, interval=300, first=60)
 
-    logger.info("🤖 SID Premium Hoster Bot STARTED (Dedicated API + JSON Registry + Anime PFP)!")
+    logger.info("🤖 SID Premium Hoster Bot STARTED (HTML Safe + Colored Animated Buttons)!")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
