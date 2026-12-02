@@ -79,7 +79,7 @@ logger = logging.getLogger(__name__)
 START_TIME = time.time()
 
 # ─── BOT & STORAGE CONFIGURATION ──────────────────────────────────────────────
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9274790969:AAEu3LGDrV9bl29Ae91RtAAz9JCgbZLBh5M")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9115559521:AAFlnxjHNCtq1F4Ll518Qj3wUPa4KquHeRE")
 OWNER_ID = int(os.getenv("OWNER_ID", "8963428089"))
 DEFAULT_API_ID = int(os.getenv("TELEGRAM_API_ID", "31145351"))
 DEFAULT_API_HASH = os.getenv("TELEGRAM_API_HASH", "c05d53f53042dac5bc26c5e6b6a403b0")
